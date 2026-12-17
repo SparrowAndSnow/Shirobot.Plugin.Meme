@@ -91,6 +91,20 @@ var png = Convert.FromBase64String(
         "usage count cannot promote a weaker match over an exact tag");
     Check(store.Search("猫", null, 1, new HashSet<string> { exact.Id }).Single().Id == popular!.Id,
         "recent IDs are excluded before the search limit");
+    var both = await store.AddAsync([3], "image/png", "一脸无语", ["猫猫"], ["confused"], new MemeSource(), null);
+    var terms = store.GetQueryTerms("猫猫，猫猫 / 无语");
+    Check(terms.SequenceEqual(["猫猫", "无语"]) && store.SearchTerms(terms, null, 8).Single().Id == both!.Id,
+        "distinct keywords can match across tags and caption; the best coverage wins before random choice");
+    Check(store.SearchTerms(terms, "happy", 8).Single().Id == popular!.Id &&
+          store.SearchTerms(terms, null, 8, new HashSet<string> { both!.Id }).Single().Id == popular.Id,
+        "keyword coverage respects emotion and recent exclusions");
+    Check(store.GetQueryTerms("无语的猫").SequenceEqual(["无语", "猫"]) &&
+          store.GetQueryTerms("  猫、狗,猫\t图片 ").SequenceEqual(["猫", "狗"]) &&
+          store.GetQueryTerms("图片，表情包").Length == 0,
+        "explicit single-character terms survive splitting and generic words are skipped");
+    Check(MemeTagging.QueryTerms("猫猫头无语", ["猫猫", "猫猫头", "无语"]).SequenceEqual(["猫猫头", "无语"]) &&
+          MemeTagging.QueryTerms("完全未知", ["全", "未"]).Length == 0,
+        "joined keywords use the longest known tags without guessing single characters");
 }
 
 // ---- perceptual dedupe ----
@@ -429,14 +443,26 @@ var png = Convert.FromBase64String(
 
     var storeField = typeof(MemePlugin).GetField("_store", BindingFlags.Instance | BindingFlags.NonPublic)!;
     var store = (MemeStore)storeField.GetValue(plugin)!;
+    async Task<ChatAfterReply?> QueueMemeAsync(string? query, string? emotion, string channel = "fallback")
+    {
+        var result = await CallAsync<ChatToolCall, ChatToolResult>("chat.tool.send_meme",
+            new ChatToolCall(new JsonObject { ["query"] = query, ["emotion"] = emotion },
+                new ChatToolContext("qq", "test", "Group", channel, "m0", "u1", true, false)));
+        return result?.AfterReply;
+    }
+    Check(await QueueMemeAsync("无语", "confused") is null, "an empty library cannot queue a fallback");
     var item = await store.AddAsync(png, "image/png", "猫猫", ["猫"], ["happy"],
         new MemeSource { Platform = "qq", ChannelId = "g1" }, null);
     Check(item is not null, "plugin store add");
-    var unmatchedTool = await CallAsync<ChatToolCall, ChatToolResult>("chat.tool.send_meme",
-        new ChatToolCall(new JsonObject { ["query"] = "不存在的关键词" },
-            new ChatToolContext("qq", "test", "Group", "unmatched", "m0", "u1", true, false)));
-    Check(unmatchedTool is { AfterReply: null } && sentSegments.Count == 0,
-        "an unmatched AI tool query does not queue or send an unrelated image");
+    var fallback = await QueueMemeAsync("不存在的关键词", "sad");
+    Check(fallback is { Name: "send_meme" } && (string?)fallback.Arguments?["id"] == item!.Id && sentSegments.Count == 0,
+        "a library without matching or daily memes still queues one available image");
+    var fallbackSent = await CallAsync<ChatAfterReplyCall, ChatAfterReplyResult>("chat.after_reply.send_meme",
+        new ChatAfterReplyCall(fallback!.Arguments, new ChatToolContext("qq", "test", "Group", "fallback", "m0", "u1", true, false),
+            new ChatReplyState(TextSent: true, Mention: false, Quote: false)));
+    Check(fallbackSent is { Ok: true } && sentSegments.OfType<ImageSegment>().Count() == 1 &&
+          await QueueMemeAsync("不存在", "sad") is null, "fallback sends once after text and respects cooldown");
+    sentSegments.Clear();
     var unmatchedContract = await CallAsync<MemeSelectRequest, MemeSelectResponse>(MemeLibrary.Select.Name,
         new MemeSelectRequest("猫", Emotion: "sad", ChannelId: "unmatched"));
     Check(unmatchedContract is { Meme: null }, "unmatched emotion remains unavailable through the library contract");
@@ -466,6 +492,7 @@ var png = Convert.FromBase64String(
     Check(PluginJson.Deserialize<MemeStats>(statsJson.Span) is { Enabled: true, Count: 1 },
         "exported library contract provides statistics");
     config.Meme.Enabled = false;
+    Check(await QueueMemeAsync("不存在", null, "disabled-group") is null, "fallback respects disabled library");
     Check((await CallAsync<MemeSelectRequest, MemeSelectResponse>(MemeLibrary.Select.Name,
         new MemeSelectRequest("猫", ChannelId: "disabled-group"))) is { Meme: null } &&
         (await CallAsync<MemeSendRequest, MemeSendResponse>(MemeLibrary.Send.Name,
@@ -625,6 +652,30 @@ var png = Convert.FromBase64String(
     await store.UpdateMetadataAsync(uploadedItem.Id, "猫", ["猫"], ["happy"]);
     var other = await store.AddAsync(CreateSolidBmp(8, 8, 255, 0, 0), "image/bmp", "狗", ["猫", "狗"], ["happy"], new MemeSource(), null);
     var third = await store.AddAsync(CreateSolidBmp(8, 8, 0, 0, 255), "image/bmp", "鸟", ["鸟"], ["sad"], new MemeSource(), null);
+    var daily = await store.AddAsync(CreateSolidBmp(8, 8, 0, 255, 0), "image/bmp", "咖啡", ["咖啡"], ["daily"], new MemeSource(), null);
+    Check((string?)(await QueueMemeAsync("猫 狗", null))?.Arguments?["id"] == other!.Id &&
+          (string?)(await QueueMemeAsync("猫，狗", "happy"))?.Arguments?["id"] == other.Id,
+        "send_meme prioritizes multi-keyword matches over single matches and emotion fallback");
+    Check((string?)(await QueueMemeAsync("未知 鸟", null))?.Arguments?["id"] == third!.Id &&
+          await plugin.SelectAsync(new MemeQuery("未知 鸟")) is null,
+        "single keyword rescue is limited to send_meme");
+    await store.UpdateMetadataAsync(uploadedItem.Id, "猫 狗", ["猫猫", "无语"], ["confused"]);
+    Check((string?)(await QueueMemeAsync("猫 狗", null))?.Arguments?["id"] == uploadedItem.Id &&
+          (string?)(await QueueMemeAsync("猫猫无语", null))?.Arguments?["id"] == uploadedItem.Id,
+        "full phrase wins before splitting and joined Chinese tags match before emotion fallback");
+    await store.UpdateMetadataAsync(uploadedItem.Id, "猫", ["猫"], ["happy"]);
+    Check((string?)(await QueueMemeAsync("狗", "happy"))?.Arguments?["id"] == other!.Id,
+        "matching keyword and emotion take precedence over emotion alone");
+    Check((string?)(await QueueMemeAsync("狗 开心", "sad"))?.Arguments?["id"] == third!.Id,
+        "explicit emotion takes precedence over inferred emotion on a keyword miss");
+    Check((string?)(await QueueMemeAsync("委屈 想哭", null))?.Arguments?["id"] == third!.Id,
+        "query-only misses infer emotion from Chinese keywords");
+    Check((string?)(await QueueMemeAsync(null, "sad"))?.Arguments?["id"] == third!.Id,
+        "emotion-only requests still honor the requested category");
+    Check((string?)(await QueueMemeAsync("不存在", "shy"))?.Arguments?["id"] == daily!.Id &&
+          (string?)(await QueueMemeAsync(null, null))?.Arguments?["id"] == daily.Id,
+        "missing category and empty tool arguments fall back to daily");
+    await store.RemoveAsync(daily!.Id);
     var rotationTarget = target with { ChannelId = "rotation" };
     var firstChoice = await plugin.SelectAsync(new MemeQuery("猫", "happy", "rotation", Limit: 1));
     Check(firstChoice?.Id == uploadedItem.Id, "rotation initially honors the keyword");

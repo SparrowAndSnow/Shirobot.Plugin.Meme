@@ -702,30 +702,27 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
     internal static ChatToolInfo ChatToolInfoFor()
     {
         return new ChatToolInfo(
-            "Select one local meme matching the supplied keyword and/or emotion and send it after the current reply. " +
-            "Returns unavailable when no matching meme exists or the conversation is in cooldown.",
+            "Queue one local meme after your reply. Supply short keywords separated by spaces and the desired emotion. " +
+            "If the keyword misses, selection falls back to emotion, daily, then any available meme.",
             PluginJsonSchema.For<SendMemeToolArgs>(),
             MaxCallsPerTurn: 1);
     }
 
     /// <summary>send_meme 工具：选一张表情，要求 AI 聊天在回复后调用同名的回复后动作发送。</summary>
-    private async Task<ChatToolResult> HandleChatToolAsync(ChatToolCall call, CancellationToken cancellationToken)
+    private Task<ChatToolResult> HandleChatToolAsync(ChatToolCall call, CancellationToken cancellationToken)
     {
         var args = call.Arguments.As<SendMemeToolArgs>();
         var query = args?.Query?.Trim() ?? "";
         var emotion = args?.Emotion?.Trim();
-        if (query.Length == 0 && string.IsNullOrWhiteSpace(emotion))
-            return new ChatToolResult("query or emotion is required.");
-
-        var selection = await SelectAsync(new MemeQuery(query, emotion, call.Context.ChannelId, call.Context.SenderId), cancellationToken)
-            .ConfigureAwait(false);
+        var request = new MemeQuery(query, emotion, call.Context.ChannelId, call.Context.SenderId);
+        var selection = SelectMeme(request, allowFallback: true, cancellationToken);
         if (selection is null)
-            return new ChatToolResult("No matching meme is available, or this conversation is in cooldown. No image has been queued.");
+            return Task.FromResult(new ChatToolResult("The library is empty, disabled or rate-limited. No image has been queued."));
 
         var content = $"Selected a meme ({selection.Caption}; tags: {string.Join(", ", selection.Tags)}). " +
                       "It is queued for sending after your reply.";
-        return new ChatToolResult(content,
-            new ChatAfterReply(ChatToolName, PluginJson.ToNode(new SendMemeArgs(selection.Id, args?.Caption))!.AsObject()));
+        var after = new ChatAfterReply(ChatToolName, PluginJson.ToNode(new SendMemeArgs(selection.Id, args?.Caption))!.AsObject());
+        return Task.FromResult(new ChatToolResult(content, after));
     }
 
     /// <summary>
@@ -747,9 +744,14 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
             result.Success ? caption.Length > 0 ? caption : $"[表情：{selection.Caption}]" : null);
     }
 
-    public async Task<MemeSelection?> SelectAsync(MemeQuery query, CancellationToken cancellationToken = default)
+    public Task<MemeSelection?> SelectAsync(MemeQuery query, CancellationToken cancellationToken = default)
+        => Task.FromResult(SelectMeme(query, allowFallback: false, cancellationToken));
+
+    private MemeSelection? SelectMeme(MemeQuery query, bool allowFallback, CancellationToken cancellationToken)
     {
-        if (!_config.Meme.Enabled || _store is null) return null;
+        cancellationToken.ThrowIfCancellationRequested();
+        var store = _store;
+        if (!_config.Meme.Enabled || store is null) return null;
 
         var key = string.IsNullOrWhiteSpace(query.ChannelId) ? "global" : query.ChannelId;
         if (IsBlocked(key)) return null;
@@ -759,24 +761,42 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
             recentIds = _recent.TryGetValue(key, out var recent) ? recent.ToArray() : [];
 
         var excluded = recentIds.ToHashSet(StringComparer.Ordinal);
-        var candidates = SearchAvailable(excluded);
-        if (candidates.Count == 0 && recentIds.Length > 0)
+        var last = recentIds.Length > 1 ? new HashSet<string>(StringComparer.Ordinal) { recentIds[^1] } : null;
+        var keyword = query.Query?.Trim() ?? "";
+        if (!allowFallback || keyword.Length > 0)
         {
-            // 小库可能全部落在最近 30 张内；开启下一轮，仍避免连续发送上一张。
-            excluded = new HashSet<string>(StringComparer.Ordinal) { recentIds[^1] };
-            candidates = SearchAvailable(excluded);
+            var match = Pick(keyword.Length == 0 ? [] : [keyword], query.Emotion);
+            if (match is not null || !allowFallback) return match;
+
+            var terms = store.GetQueryTerms(keyword);
+            if (terms.Length > 0)
+            {
+                match = Pick(terms, query.Emotion);
+                if (match is not null) return match;
+            }
         }
 
-        // 库里只有一张图片时仍允许发送。
-        if (candidates.Count == 0)
-            candidates = SearchAvailable(null);
-        if (candidates.Count == 0) return null;
-        return candidates[Random.Shared.Next(candidates.Count)];
-
-        IReadOnlyList<MemeSelection> SearchAvailable(IReadOnlySet<string>? excludedIds)
+        // 仅 AI 发图放宽条件。先尊重模型指定的情绪，没传时沿用入库时的情绪识别规则。
+        IEnumerable<string> emotions = string.IsNullOrWhiteSpace(query.Emotion)
+            ? MemeTagging.GuessEmotions(keyword)
+            : [query.Emotion];
+        foreach (var emotion in emotions.Append("daily").Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            var limit = Math.Max(1, query.Limit);
-            return _store.Search(query.Query, query.Emotion, limit, excludedIds);
+            var match = Pick([], emotion);
+            if (match is not null) return match;
+        }
+        return Pick([], null);
+
+        MemeSelection? Pick(IReadOnlyList<string> terms, string? emotion)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var candidates = store.SearchTerms(terms, emotion, query.Limit, excluded);
+            // 每一级匹配先避开最近 30 张，再避开上一张，最后允许小库重复。
+            if (candidates.Count == 0 && last is not null)
+                candidates = store.SearchTerms(terms, emotion, query.Limit, last);
+            if (candidates.Count == 0 && excluded.Count > 0)
+                candidates = store.SearchTerms(terms, emotion, query.Limit);
+            return candidates.Count == 0 ? null : candidates[Random.Shared.Next(candidates.Count)];
         }
     }
 

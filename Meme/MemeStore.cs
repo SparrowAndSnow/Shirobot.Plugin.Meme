@@ -211,17 +211,28 @@ internal sealed class MemeStore : IDisposable
         }
     }
 
+    public string[] GetQueryTerms(string query)
+    {
+        MemeItem[] snapshot;
+        lock (_sync) snapshot = _items.ToArray();
+        return MemeTagging.QueryTerms(query, snapshot.SelectMany(item => item.Tags));
+    }
+
     public IReadOnlyList<MemeSelection> Search(string? query, string? emotion, int limit,
+        IReadOnlySet<string>? excludedIds = null)
+        => SearchTerms(string.IsNullOrWhiteSpace(query) ? [] : [query.Trim()], emotion, limit, excludedIds);
+
+    public IReadOnlyList<MemeSelection> SearchTerms(IReadOnlyList<string> terms, string? emotion, int limit,
         IReadOnlySet<string>? excludedIds = null)
     {
         List<MemeItem> snapshot;
         lock (_sync)
             snapshot = _items.ToList();
 
-        var normalizedQuery = (query ?? "").Trim();
         var normalizedEmotion = (emotion ?? "").Trim();
 
-        var scored = new List<(MemeItem Item, double Score)>();
+        var scored = new List<(MemeItem Item, int Score)>();
+        var bestCoverage = 0;
         foreach (var item in snapshot)
         {
             // 在截断候选集前排除最近发过的图片，避免候选窗口被旧图占满。
@@ -231,21 +242,26 @@ internal sealed class MemeStore : IDisposable
                 !item.Emotions.Any(e => string.Equals(e, normalizedEmotion, StringComparison.OrdinalIgnoreCase)))
                 continue;
 
-            var score = 0d;
-            if (normalizedQuery.Length > 0)
+            var score = 0;
+            var coverage = 0;
+            foreach (var term in terms)
             {
-                var inCaption = item.Caption.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase);
-                var exactTag = item.Tags.Any(t => string.Equals(t, normalizedQuery, StringComparison.OrdinalIgnoreCase));
-                var partialTag = item.Tags.Any(t => t.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase));
+                var inCaption = item.Caption.Contains(term, StringComparison.OrdinalIgnoreCase);
+                var exactTag = item.Tags.Contains(term, StringComparer.OrdinalIgnoreCase);
+                var partialTag = exactTag || item.Tags.Any(t => t.Contains(term, StringComparison.OrdinalIgnoreCase));
                 if (!inCaption && !partialTag)
                     continue;
+                coverage++;
                 if (exactTag) score += 6;
                 if (partialTag) score += 3;
                 if (inCaption) score += 2;
             }
-            else
+            // 最后会随机选图，不能让只命中一个词的图片混进多词命中的候选池。
+            if ((terms.Count > 0 && coverage == 0) || coverage < bestCoverage) continue;
+            if (coverage > bestCoverage)
             {
-                score = 1;
+                bestCoverage = coverage;
+                scored.Clear();
             }
 
             scored.Add((item, score));

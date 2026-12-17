@@ -33,6 +33,38 @@ internal static partial class MemeTagging
         return result.Count > 0 ? result : ["daily"];
     }
 
+    /// <summary>完整查询未命中后拆词。保留显式的单字词，连写时只识别图库已有的多字标签。</summary>
+    internal static string[] QueryTerms(string query, IEnumerable<string> libraryTags)
+    {
+        if (query.Length is 0 or > 128) return [];
+        var parts = QuerySeparator().Split(query)
+            .Where(IsTerm).Distinct(StringComparer.OrdinalIgnoreCase).Take(8).ToArray();
+        if (parts.Length != 1 || parts[0] != query) return parts;
+        if (query.Length < 3) return [];
+
+        var text = parts[0];
+        var tags = libraryTags.Where(tag => tag.Length >= 2 && tag.Length < text.Length &&
+                IsTerm(tag) && text.Contains(tag, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(tag => tag.Length).ToArray();
+        if (tags.Length == 0) return [];
+
+        // 从左到右优先取长标签，避免“猫猫头”和“猫猫”重复计分。
+        var terms = new List<string>();
+        for (var i = 0; i < text.Length && terms.Count < 8;)
+        {
+            var tag = tags.FirstOrDefault(t => text.AsSpan(i).StartsWith(t, StringComparison.OrdinalIgnoreCase));
+            if (tag is null) { i++; continue; }
+            if (!terms.Contains(tag, StringComparer.OrdinalIgnoreCase)) terms.Add(tag);
+            i += tag.Length;
+        }
+        return terms.ToArray();
+
+        static bool IsTerm(string word) => word.Length > 0 && word != "表情包" && !StopWords.Contains(word);
+    }
+
+    [GeneratedRegex(@"[\s\p{P}|｜+＋的]+")]
+    private static partial Regex QuerySeparator();
+
     public static List<string> ExtractTags(string text, string? summary, MarketFaceInfo? marketFace)
     {
         var result = new List<string>();
