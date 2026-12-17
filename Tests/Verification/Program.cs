@@ -440,6 +440,9 @@ var png = Convert.FromBase64String(
     Check(provided.ContainsKey("chat.after_reply.send_meme") && toolInfo is { MaxCallsPerTurn: 1 } &&
           (string?)toolInfo.Parameters?["properties"]?["query"]?["type"] == "string" && toolInfo.Prompt is null,
         "plugin exposes the meme tool without injecting a system prompt");
+    Check((string?)toolInfo?.Parameters?["properties"]?["as_reaction"]?["type"] == "boolean" &&
+          (string?)toolInfo.Parameters?["required"]?[0] == "as_reaction",
+        "send_meme asks the model to distinguish reply reactions from explicit requests");
 
     var storeField = typeof(MemePlugin).GetField("_store", BindingFlags.Instance | BindingFlags.NonPublic)!;
     var store = (MemeStore)storeField.GetValue(plugin)!;
@@ -653,6 +656,38 @@ var png = Convert.FromBase64String(
     var other = await store.AddAsync(CreateSolidBmp(8, 8, 255, 0, 0), "image/bmp", "狗", ["猫", "狗"], ["happy"], new MemeSource(), null);
     var third = await store.AddAsync(CreateSolidBmp(8, 8, 0, 0, 255), "image/bmp", "鸟", ["鸟"], ["sad"], new MemeSource(), null);
     var daily = await store.AddAsync(CreateSolidBmp(8, 8, 0, 255, 0), "image/bmp", "咖啡", ["咖啡"], ["daily"], new MemeSource(), null);
+    var replyChat = chat with { ChannelId = "reaction", MessageId = "reply-source" };
+    async Task<ChatAfterReply?> TryReact(ChatToolContext context, string mood, bool reaction = true)
+    {
+        var arguments = new JsonObject { ["query"] = "狗 开心", ["emotion"] = mood, ["as_reaction"] = reaction };
+        return (await CallAsync<ChatToolCall, ChatToolResult>("chat.tool.send_meme", new ChatToolCall(arguments, context)))?.AfterReply;
+    }
+    Check(config.Meme.ReplyMemeChancePercent == 30 &&
+          MemePlugin.ShouldAttachReaction(replyChat, 30) == MemePlugin.ShouldAttachReaction(replyChat, 30),
+        "reaction chance defaults to 30 percent and repeated calls share the decision");
+    config.Meme.ReplyMemeChancePercent = 0;
+    Check(await TryReact(replyChat, "happy") is null && await TryReact(replyChat, "happy", false) is not null,
+        "zero probability skips optional reactions without suppressing explicit requests");
+    config.Meme.ReplyMemeChancePercent = 100;
+    Check(await TryReact(replyChat with { Proactive = true }, "happy") is null &&
+          await TryReact(replyChat with { MessageId = null }, "happy") is null,
+        "unaddressed proactive chat and missing source messages cannot trigger reactions");
+    Check(await TryReact(replyChat, "shy") is null &&
+          (string?)(await TryReact(replyChat, "sad"))?.Arguments?["id"] == third!.Id,
+        "reaction misses stay within the reply mood instead of sending unrelated daily images");
+    sentSegments.Clear();
+    var reactionAction = await TryReact(replyChat, "happy");
+    Check((string?)reactionAction?.Arguments?["id"] == other!.Id && sentSegments.Count == 0,
+        "reaction selection matches both reply keywords and emotion without sending early");
+    Task<ChatAfterReplyResult?> DeliverReaction(bool textSent) =>
+        CallAsync<ChatAfterReplyCall, ChatAfterReplyResult>("chat.after_reply.send_meme",
+            new ChatAfterReplyCall(reactionAction!.Arguments, replyChat, new ChatReplyState(textSent, false, false)));
+    Check(await DeliverReaction(false) is { Ok: false } && sentSegments.Count == 0,
+        "a reaction can never substitute for the text reply");
+    var deliveries = await Task.WhenAll(DeliverReaction(true), DeliverReaction(true));
+    Check(deliveries.Count(x => x?.Ok == true) == 1 && sentSegments is [ImageSegment],
+        "one image follows text even with duplicate callbacks and no cooldown");
+    config.Meme.ReplyMemeChancePercent = 30;
     Check((string?)(await QueueMemeAsync("猫 狗", null))?.Arguments?["id"] == other!.Id &&
           (string?)(await QueueMemeAsync("猫，狗", "happy"))?.Arguments?["id"] == other.Id,
         "send_meme prioritizes multi-keyword matches over single matches and emotion fallback");

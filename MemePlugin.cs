@@ -7,7 +7,7 @@ using ShiroBot.SDK.Dashboard;
 using ShiroBot.SDK.Models;
 using ShiroBot.SDK.Plugin;
 
-[assembly: ShiroBotPackage("shirobot.plugin.meme", ShiroBotPackageKind.Plugin, "1.0.4")]
+[assembly: ShiroBotPackage("shirobot.plugin.meme", ShiroBotPackageKind.Plugin, "1.0.5")]
 [assembly: RequiresShiroBotPackage("shirobot.model.qq", MinimumVersion = "0.9.8")]
 
 namespace ShiroBot.MemePlugin;
@@ -15,7 +15,7 @@ namespace ShiroBot.MemePlugin;
 [BotPlugin(
     "MemePlugin",
     Name = "表情包插件",
-    Version = "1.0.4",
+    Version = "1.0.5",
     Description = "本地表情库、群聊盗图采集、QQ 商城表情降级发送，并向其他插件提供表情服务。",
     Author = "SparrowAndSnow",
     GithubRepo = "SparrowAndSnow/Shirobot.Plugin.Meme",
@@ -43,6 +43,7 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
         download_timeout_seconds = 15
         library_dir = "memes"
         ai_tool_enabled = true
+        reply_meme_chance_percent = 30
         ai_tagging_enabled = false
         ai_provider = "auto"
         ai_base_url = ""
@@ -67,6 +68,7 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
     private readonly CancellationTokenSource _lifetime = new();
     private int _retagRunning;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
+    private readonly Queue<(string Platform, string? Instance, string Type, string Channel, string? Message)> _sentReplies = new();
     private readonly Dictionary<string, ChannelUsage> _usage = new(StringComparer.Ordinal);
     private IDisposable? _chatTool;
     private IDisposable? _saveChatTool;
@@ -701,27 +703,58 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
 
     internal static ChatToolInfo ChatToolInfoFor()
     {
+        var schema = PluginJsonSchema.For<SendMemeToolArgs>();
+        // 模型显式区分配图和点图，旧调用方未提供此参数时保留直接点图行为。
+        schema["required"] = new System.Text.Json.Nodes.JsonArray("as_reaction");
+        schema["properties"]!["as_reaction"]!.AsObject().Remove("default");
         return new ChatToolInfo(
-            "Queue one local meme after your reply. Supply short keywords separated by spaces and the desired emotion. " +
-            "If the keyword misses, selection falls back to emotion, daily, then any available meme.",
-            PluginJsonSchema.For<SendMemeToolArgs>(),
+            "回复用户的日常闲聊、接梗、吐槽或表达情绪时，主动调用一次并设 as_reaction=true，不必等用户要图，也不要自己抽概率。" +
+            "先想好你要回复的内容，用 query 传你这句回复的 1–3 个简短中文关键词（空格分开），emotion 传你自己的语气，" +
+            "例如害羞地道谢用「捂脸 害羞」和 shy。插件决定是否配图。调用后照常发文字，不提工具、不重试。严肃问答不配图。" +
+            "只有用户明确要求发表情包时才设 as_reaction=false，按用户指定内容选图。",
+            schema,
             MaxCallsPerTurn: 1);
+    }
+
+    // 相同来源消息的多次调用共用一次概率判断，避免重试提高发送概率。
+    internal static bool ShouldAttachReaction(ChatToolContext chat, int chancePercent)
+    {
+        if (chat.Proactive || string.IsNullOrWhiteSpace(chat.MessageId) || string.IsNullOrWhiteSpace(chat.SenderId))
+            return false;
+        var bucket = (uint)HashCode.Combine(chat.Platform, chat.InstanceId, chat.ChannelType, chat.ChannelId,
+            chat.SenderId, chat.MessageId) % 100;
+        return bucket < chancePercent;
     }
 
     /// <summary>send_meme 工具：选一张表情，要求 AI 聊天在回复后调用同名的回复后动作发送。</summary>
     private Task<ChatToolResult> HandleChatToolAsync(ChatToolCall call, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_config.Meme.Enabled || !_config.Meme.AiToolEnabled)
+            return Task.FromResult(new ChatToolResult("表情工具已关闭。"));
         var args = call.Arguments.As<SendMemeToolArgs>();
         var query = args?.Query?.Trim() ?? "";
         var emotion = args?.Emotion?.Trim();
-        var request = new MemeQuery(query, emotion, call.Context.ChannelId, call.Context.SenderId);
-        var selection = SelectMeme(request, allowFallback: true, cancellationToken);
-        if (selection is null)
-            return Task.FromResult(new ChatToolResult("The library is empty, disabled or rate-limited. No image has been queued."));
+        var reaction = args?.AsReaction == true;
+        if (call.Context.Proactive)
+            return Task.FromResult(new ChatToolResult("主动插话时不配图。"));
+        if (reaction && (!ShouldAttachReaction(call.Context, _config.Meme.ReplyMemeChancePercent) ||
+                         (query.Length == 0 && string.IsNullOrEmpty(emotion))))
+        {
+            BotLog.Info("Meme 回复配图：跳过本轮，未通过概率判断或缺少上下文。");
+            return Task.FromResult(new ChatToolResult("本轮只回复文字。请直接回答，不要再次调用表情工具。"));
+        }
 
-        var content = $"Selected a meme ({selection.Caption}; tags: {string.Join(", ", selection.Tags)}). " +
-                      "It is queued for sending after your reply.";
-        var after = new ChatAfterReply(ChatToolName, PluginJson.ToNode(new SendMemeArgs(selection.Id, args?.Caption))!.AsObject());
+        var request = new MemeQuery(query, emotion, call.Context.ChannelId, call.Context.SenderId);
+        var selection = SelectMeme(request, reaction ? SelectionMode.Reaction : SelectionMode.Requested, cancellationToken);
+        if (reaction) BotLog.Info(selection is null ? "Meme 回复配图：未匹配或正在冷却。" : "Meme 回复配图：已选图，等待文字回复。");
+        if (selection is null)
+            return Task.FromResult(new ChatToolResult("本轮没有可用表情或正在冷却，请直接回复文字，不要重试。"));
+
+        var content = reaction
+            ? "已选好配图，请按原计划正常回复文字。表情会跟在文字后面，无需提及配图。"
+            : $"Selected a meme ({selection.Caption}; tags: {string.Join(", ", selection.Tags)}). It is queued for sending after your reply.";
+        var after = new ChatAfterReply(ChatToolName, PluginJson.ToNode(new SendMemeArgs(selection.Id, args?.Caption, reaction))!.AsObject());
         return Task.FromResult(new ChatToolResult(content, after));
     }
 
@@ -731,6 +764,9 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
     private async Task<ChatAfterReplyResult> HandleAfterReplyAsync(ChatAfterReplyCall call, CancellationToken cancellationToken)
     {
         var args = call.Arguments.As<SendMemeArgs>();
+        if (!_config.Meme.AiToolEnabled || args?.AsReaction == true &&
+            (!call.Reply.TextSent || !ShouldAttachReaction(call.Context, _config.Meme.ReplyMemeChancePercent)))
+            return new ChatAfterReplyResult(false, "本轮没有文字回复或配图已关闭");
         var selection = string.IsNullOrWhiteSpace(args?.Id) ? null : _store?.GetById(args.Id);
         if (selection is null || !string.Equals(selection.Id, args!.Id, StringComparison.Ordinal))
             return new ChatAfterReplyResult(false, "未找到该表情");
@@ -739,15 +775,17 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
         var context = call.Context;
         var target = new MemeSendTarget(context.Platform, context.InstanceId, context.ChannelType, context.ChannelId,
             context.MessageId, context.SenderId, context.IsGroup, call.Reply.Mention, call.Reply.Quote);
-        var result = await SendAsync(selection, target, caption, cancellationToken).ConfigureAwait(false);
+        var result = await SendCoreAsync(selection, target, caption, chatReply: true, cancellationToken).ConfigureAwait(false);
         return new ChatAfterReplyResult(result.Success, result.Error,
             result.Success ? caption.Length > 0 ? caption : $"[表情：{selection.Caption}]" : null);
     }
 
     public Task<MemeSelection?> SelectAsync(MemeQuery query, CancellationToken cancellationToken = default)
-        => Task.FromResult(SelectMeme(query, allowFallback: false, cancellationToken));
+        => Task.FromResult(SelectMeme(query, SelectionMode.Strict, cancellationToken));
 
-    private MemeSelection? SelectMeme(MemeQuery query, bool allowFallback, CancellationToken cancellationToken)
+    private enum SelectionMode { Strict, Requested, Reaction }
+
+    private MemeSelection? SelectMeme(MemeQuery query, SelectionMode mode, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var store = _store;
@@ -763,10 +801,10 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
         var excluded = recentIds.ToHashSet(StringComparer.Ordinal);
         var last = recentIds.Length > 1 ? new HashSet<string>(StringComparer.Ordinal) { recentIds[^1] } : null;
         var keyword = query.Query?.Trim() ?? "";
-        if (!allowFallback || keyword.Length > 0)
+        if (mode == SelectionMode.Strict || keyword.Length > 0)
         {
             var match = Pick(keyword.Length == 0 ? [] : [keyword], query.Emotion);
-            if (match is not null || !allowFallback) return match;
+            if (match is not null || mode == SelectionMode.Strict) return match;
 
             var terms = store.GetQueryTerms(keyword);
             if (terms.Length > 0)
@@ -780,12 +818,14 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
         IEnumerable<string> emotions = string.IsNullOrWhiteSpace(query.Emotion)
             ? MemeTagging.GuessEmotions(keyword)
             : [query.Emotion];
-        foreach (var emotion in emotions.Append("daily").Distinct(StringComparer.OrdinalIgnoreCase))
+        // 附图必须贴合语气。只有明确点图时，才继续放宽到日常或全库随机。
+        if (mode == SelectionMode.Requested) emotions = emotions.Append("daily");
+        foreach (var emotion in emotions.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             var match = Pick([], emotion);
             if (match is not null) return match;
         }
-        return Pick([], null);
+        return mode == SelectionMode.Requested ? Pick([], null) : null;
 
         MemeSelection? Pick(IReadOnlyList<string> terms, string? emotion)
         {
@@ -800,11 +840,15 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
         }
     }
 
-    public async Task<MemeSendResult> SendAsync(
+    public Task<MemeSendResult> SendAsync(
         MemeSelection selection,
         MemeSendTarget target,
         string? caption = null,
         CancellationToken cancellationToken = default)
+        => SendCoreAsync(selection, target, caption, chatReply: false, cancellationToken);
+
+    private async Task<MemeSendResult> SendCoreAsync(MemeSelection selection, MemeSendTarget target,
+        string? caption, bool chatReply, CancellationToken cancellationToken)
     {
         if (!_config.Meme.Enabled || _sender is null || _store is null)
             return new MemeSendResult(false, Error: "表情库未启用");
@@ -812,6 +856,11 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
         await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // AIChat 可能并行调用同一工具。即使关闭冷却，一条触发消息也只发一张。
+            var replyKey = (target.Platform, target.InstanceId, target.ChannelType, target.ChannelId, target.MessageId);
+            var trackReply = chatReply && !string.IsNullOrWhiteSpace(target.MessageId);
+            if (trackReply && _sentReplies.Contains(replyKey))
+                return new MemeSendResult(false, Error: "本轮已发表情");
             var key = string.IsNullOrWhiteSpace(target.ChannelId) ? "global" : target.ChannelId;
             if (IsBlocked(key))
                 return new MemeSendResult(false, Error: "本会话表情发送正在冷却或已达每小时上限");
@@ -820,6 +869,11 @@ public sealed partial class MemePlugin : PluginBase<MemeConfig>, IMemeService
                 .ConfigureAwait(false);
             if (!result.Success) return result;
 
+            if (trackReply)
+            {
+                _sentReplies.Enqueue(replyKey);
+                if (_sentReplies.Count > 128) _sentReplies.Dequeue();
+            }
             await _store.MarkUsedAsync(selection.Id, cancellationToken).ConfigureAwait(false);
 
             lock (_usage)

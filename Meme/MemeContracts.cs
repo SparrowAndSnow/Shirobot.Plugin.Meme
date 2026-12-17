@@ -65,9 +65,10 @@ public sealed record MarketFaceInfo(
 public sealed record SendMemeToolArgs(
     [property: global::System.ComponentModel.Description("Short Chinese keyword(s) describing the desired meme, e.g. 猫, 无语, 大笑, 摸鱼.")] string? Query = null,
     [property: global::System.ComponentModel.Description("Optional emotion category: happy, sad, angry, confused, shy or daily.")] string? Emotion = null,
-    [property: global::System.ComponentModel.Description("Optional short caption, used only when you write no reply text.")] string? Caption = null);
+    [property: global::System.ComponentModel.Description("Optional short caption, used only when you write no reply text.")] string? Caption = null,
+    [property: global::System.ComponentModel.Description("True when adding a reaction to your own text reply. False only when the user explicitly requests a meme.")] bool AsReaction = false);
 
 /// <summary>选中的表情，交给回复后动作发送。</summary>
 [global::ShiroBot.SDK.Plugin.PluginJson]
-public sealed record SendMemeArgs(string Id, string? Caption = null);
+public sealed record SendMemeArgs(string Id, string? Caption = null, bool AsReaction = false);
 
